@@ -1148,8 +1148,10 @@
               </div>
 
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
-                <select id="pathPolarity" title="Choose bright open floor or dark track">
-                  <option value="bright" selected>Bright Path</option>
+                <select id="pathPolarity" title="Auto Smart detects crop rows or B/W paths">
+                  <option value="auto" selected>Auto (Smart Path)</option>
+                  <option value="soil">Crop Row / Soil</option>
+                  <option value="bright">Bright Path</option>
                   <option value="dark">Dark Path</option>
                 </select>
                 <select id="bwThreshMode" title="B/W threshold sensitivity">
@@ -2267,16 +2269,29 @@
       const imgData = ctx.getImageData(0, roiY, w, roiH);
       const data = imgData.data;
 
-      const lumArr = new Uint8Array(w * roiH);
+      const totalPx = w * roiH;
+      const lumArr = new Uint8Array(totalPx);
+      const exgArr = new Uint8Array(totalPx);
+      let greenCount = 0;
+
       for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-        lumArr[p] = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        lumArr[p] = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+        const exg = Math.max(0, Math.min(255, 2 * g - r - b));
+        exgArr[p] = exg;
+        if (exg >= 18) greenCount++;
       }
 
       const polarity = $("pathPolarity").value;
       const threshMode = $("bwThreshMode").value;
-      const thresh = threshMode === "auto"
-        ? computeOtsuThreshold(lumArr)
-        : (parseInt(threshMode, 10) || 120);
+      const greenRatio = totalPx > 0 ? greenCount / totalPx : 0;
+      const useSoilMask = polarity === "soil" || (polarity === "auto" && greenRatio >= 0.12 && greenRatio <= 0.88);
+
+      const thresh = useSoilMask
+        ? Math.max(14, computeOtsuThreshold(exgArr))
+        : (threshMode === "auto" ? computeOtsuThreshold(lumArr) : (parseInt(threshMode, 10) || 120));
 
       // Find widest contiguous open-path run per row in the ROI
       const minRun = Math.max(4, Math.floor(w * 0.06));
@@ -2291,11 +2306,17 @@
         let curStart = -1;
 
         for (let x = 0; x <= w; x++) {
-          const isOpen = x < w && (
-            polarity === "bright"
-              ? lumArr[y * w + x] >= thresh
-              : lumArr[y * w + x] <= thresh
-          );
+          let isOpen = false;
+          if (x < w) {
+            const p = y * w + x;
+            if (useSoilMask) {
+              isOpen = exgArr[p] <= thresh && lumArr[p] >= 18;
+            } else if (polarity === "dark") {
+              isOpen = lumArr[p] <= thresh;
+            } else {
+              isOpen = lumArr[p] >= thresh;
+            }
+          }
           if (isOpen) {
             if (curStart === -1) curStart = x;
           } else if (curStart !== -1) {
