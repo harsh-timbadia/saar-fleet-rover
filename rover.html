@@ -2266,7 +2266,7 @@
       ctx.drawImage(img, 0, 0, w, h);
 
       const roiY = Math.floor(h * 0.42);
-      const roiH = Math.max(1, Math.floor(h * 0.96) - roiY);
+      const roiH = Math.max(1, Math.floor(h * 0.90) - roiY);
       const imgData = ctx.getImageData(0, roiY, w, roiH);
       const data = imgData.data;
 
@@ -2280,10 +2280,35 @@
         const g = data[i + 1];
         const b = data[i + 2];
         lumArr[p] = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
-        // Excess Green minus Excess Red (ExG - ExR) biased around 128 for soil vs foliage
         const exgExr = Math.round(128 + (3 * g - 2.4 * r - b));
         vegArr[p] = Math.max(0, Math.min(255, exgExr));
         if ((2 * g - r - b) >= 18) greenCount++;
+      }
+
+      // Compute adjacent-pixel edge/texture energy (catches 1px & multi-px leaf texture)
+      const edgeArr = new Float32Array(totalPx);
+      for (let y = 0; y < roiH; y++) {
+        const yNext = y < roiH - 1 ? y + 1 : y - 1;
+        for (let x = 0; x < w; x++) {
+          const xNext = x < w - 1 ? x + 1 : x - 1;
+          const p = y * w + x;
+          const gx = Math.abs(lumArr[p] - lumArr[y * w + xNext]);
+          const gy = Math.abs(lumArr[p] - lumArr[yNext * w + x]);
+          edgeArr[p] = gx + gy;
+        }
+      }
+      // Smooth texture map horizontally (window radius 4) so leaf clusters get uniform penalty
+      const smoothEdge = new Float32Array(totalPx);
+      const texR = 4;
+      for (let y = 0; y < roiH; y++) {
+        const rowOff = y * w;
+        for (let x = 0; x < w; x++) {
+          const a = Math.max(0, x - texR);
+          const b = Math.min(w - 1, x + texR);
+          let sum = 0;
+          for (let k = a; k <= b; k++) sum += edgeArr[rowOff + k];
+          smoothEdge[rowOff + x] = sum / (b - a + 1);
+        }
       }
 
       const polarity = $("pathPolarity").value;
@@ -2291,13 +2316,40 @@
       const greenRatio = totalPx > 0 ? greenCount / totalPx : 0;
       const useSoilMask = polarity === "soil" || (polarity === "auto" && greenRatio >= 0.10 && greenRatio <= 0.88);
 
-      const thresh = useSoilMask
-        ? Math.min(142, Math.max(118, computeOtsuThreshold(vegArr)))
-        : (threshMode === "auto" ? computeOtsuThreshold(lumArr) : (parseInt(threshMode, 10) || 120));
+      // Build texture-penalized luminance score for B/W mode (pushes down noisy foliage highlights)
+      const bwScoreArr = new Uint8Array(totalPx);
+      for (let p = 0; p < totalPx; p++) {
+        const pen = polarity === "dark" ? -1.1 * smoothEdge[p] : 1.1 * smoothEdge[p];
+        const s = polarity === "dark"
+          ? Math.min(255, Math.round(lumArr[p] + 1.1 * smoothEdge[p]))
+          : Math.max(0, Math.round(lumArr[p] - pen));
+        bwScoreArr[p] = s;
+      }
+
+      let thresh;
+      if (useSoilMask) {
+        thresh = Math.min(142, Math.max(118, computeOtsuThreshold(vegArr)));
+      } else if (threshMode === "auto") {
+        const otsu = computeOtsuThreshold(bwScoreArr);
+        // Shift threshold slightly toward bright path class so mid-tone sunlit leaves stay excluded
+        let hiSum = 0, hiCnt = 0;
+        let loSum = 0, loCnt = 0;
+        for (let p = 0; p < totalPx; p++) {
+          if (bwScoreArr[p] >= otsu) { hiSum += bwScoreArr[p]; hiCnt++; }
+          else { loSum += bwScoreArr[p]; loCnt++; }
+        }
+        const hiMean = hiCnt > 0 ? hiSum / hiCnt : otsu;
+        const loMean = loCnt > 0 ? loSum / loCnt : otsu;
+        thresh = polarity === "dark"
+          ? Math.round(otsu * 0.75 + loMean * 0.25)
+          : Math.round(otsu * 0.72 + hiMean * 0.28);
+      } else {
+        thresh = parseInt(threshMode, 10) || 120;
+      }
 
       // 1D morphological closing radius bridges small weeds/stones inside the track
       const closeR = Math.max(2, Math.floor(w * 0.015));
-      const minRun = Math.max(6, Math.floor(w * 0.08));
+      const minRun = Math.max(6, Math.floor(w * 0.07));
       const rowMask = new Uint8Array(w);
       const dilated = new Uint8Array(w);
       const closed = new Uint8Array(w);
@@ -2311,9 +2363,9 @@
           if (useSoilMask) {
             rowMask[x] = (vegArr[p] <= thresh && lumArr[p] >= 16) ? 1 : 0;
           } else if (polarity === "dark") {
-            rowMask[x] = lumArr[p] <= thresh ? 1 : 0;
+            rowMask[x] = bwScoreArr[p] <= thresh ? 1 : 0;
           } else {
-            rowMask[x] = lumArr[p] >= thresh ? 1 : 0;
+            rowMask[x] = bwScoreArr[p] >= thresh ? 1 : 0;
           }
         }
 
@@ -2370,16 +2422,16 @@
       if (rowCandidates.length > 0 && fullWidthRows < roiH * 0.85) {
         const sortedCenters = rowCandidates.map((r) => r.center).sort((a, b) => a - b);
         const medianCenter = sortedCenters[Math.floor(sortedCenters.length / 2)];
-        const tol = w * 0.14;
+        const tol = w * 0.12;
         const inliers = rowCandidates.filter((r) => Math.abs(r.center - medianCenter) <= tol);
         inlierCount = inliers.length;
 
         if (inliers.length > 0) {
-          // Weighted linear perspective fit: center(y) = slope * y + intercept
+          // Equal-weight linear perspective fit so wide foreground leaf flare doesn't overpower horizon corridor
           let sumW = 0, sumY = 0, sumX = 0, sumYY = 0, sumYX = 0;
           for (let i = 0; i < inliers.length; i++) {
             const r = inliers[i];
-            const wt = r.len;
+            const wt = 1;
             sumW += wt;
             sumY += wt * r.y;
             sumX += wt * r.center;
@@ -2394,14 +2446,12 @@
           const slope = Math.abs(denom) > 1e-3 ? (sumYX - sumW * meanY * meanX) / denom : 0;
           const intercept = meanX - slope * meanY;
 
-          // Evaluate target lookahead near upper-mid ROI (horizon aim) & bottom start
-          const yTop = roiY + Math.floor(roiH * 0.12);
+          const yTop = roiY + Math.floor(roiH * 0.10);
           const yBot = roiY + roiH;
           const xTop = Math.max(0, Math.min(w, slope * yTop + intercept));
           const xBot = Math.max(0, Math.min(w, slope * yBot + intercept));
           fitLine = { xTop, yTop, xBot, yBot };
 
-          // Steering offset compares the lookahead corridor centerline to camera center
           const cx = meanX;
           const norm = ((cx / w) - 0.5) * 200;
           offset = Math.max(-100, Math.min(100, Math.round(norm)));
