@@ -770,6 +770,70 @@
       cursor: pointer;
     }
 
+    /* Manual D-Pad & Semi-Auto Actuators */
+    .manual-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+      align-items: center;
+    }
+
+    @media (max-width: 780px) {
+      .manual-grid { grid-template-columns: 1fr; }
+    }
+
+    .dpad-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .dpad {
+      display: grid;
+      grid-template-columns: repeat(3, 84px);
+      grid-template-rows: repeat(3, 60px);
+      gap: 8px;
+    }
+
+    .dpad button {
+      width: 100%;
+      height: 100%;
+      font-size: 0.9rem;
+      font-weight: 800;
+      border-radius: 12px;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+
+    .dpad button.holding {
+      background: #1c190d !important;
+      color: var(--neon-yellow) !important;
+      transform: scale(0.96);
+    }
+
+    .semi-auto-box {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      background: var(--panel-alt);
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+
+    .semi-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .semi-row button {
+      padding: 12px 10px;
+      font-size: 0.88rem;
+    }
+
     /* Console */
     .console-log {
       background: #1a170b;
@@ -1216,6 +1280,53 @@
             Pair <strong>Agricultural_Rover</strong> in Bluetooth settings, then tap <strong>🔌 Bluetooth SPP / USB</strong> and select it from the list.
           </div>
         </section>
+
+        <!-- MANUAL DRIVE PAD & SEMI-AUTO ACTUATORS -->
+        <section class="card col-12">
+          <div class="card-header">
+            <span class="card-title">Manual Drive &amp; Semi-Automatic Controls</span>
+            <span id="manualStatusPill" class="card-sub">Hold direction to drive • Release to stop</span>
+          </div>
+
+          <div class="manual-grid">
+            <div class="dpad-wrap">
+              <div class="dpad">
+                <div></div>
+                <button type="button" class="btn-neon manual-btn" data-cmd="manual:fwd" disabled>▲ Front</button>
+                <div></div>
+
+                <button type="button" class="btn-neon manual-btn" data-cmd="manual:left" disabled>◄ Left</button>
+                <button type="button" id="btnManualStop" class="btn-stop" disabled>■ Stop</button>
+                <button type="button" class="btn-neon manual-btn" data-cmd="manual:right" disabled>► Right</button>
+
+                <div></div>
+                <button type="button" class="btn-neon manual-btn" data-cmd="manual:back" disabled>▼ Back</button>
+                <div></div>
+              </div>
+              <div style="font-size:0.75rem;color:var(--muted);font-weight:600;">
+                Hold button (or Arrow keys) to move; releasing stops immediately.
+              </div>
+            </div>
+
+            <div class="semi-auto-box">
+              <div>
+                <div style="font-size:0.78rem;color:var(--muted);font-weight:700;text-transform:uppercase;margin-bottom:6px;">Probe Servo (MG995)</div>
+                <div class="semi-row">
+                  <button type="button" class="btn-amber semi-btn" data-cmd="servo:up" disabled>⬆ Servo Up</button>
+                  <button type="button" class="btn-amber semi-btn" data-cmd="servo:down" disabled>⬇ Servo Down</button>
+                </div>
+              </div>
+
+              <div>
+                <div style="font-size:0.78rem;color:var(--muted);font-weight:700;text-transform:uppercase;margin-bottom:6px;">Water Pump (L298N)</div>
+                <div class="semi-row">
+                  <button type="button" class="btn-start semi-btn" data-cmd="pump:on" disabled>💧 Pump ON</button>
+                  <button type="button" class="btn-stop semi-btn" data-cmd="pump:off" disabled>🚫 Pump OFF</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
 
@@ -1542,6 +1653,10 @@
       btnSendAlign.disabled = !connected;
       btnSendCmd.disabled = !connected;
       cmdInput.disabled = !connected;
+      $("btnManualStop").disabled = !connected;
+      document.querySelectorAll(".manual-btn, .semi-btn").forEach((b) => {
+        b.disabled = !connected;
+      });
 
       connBadge.classList.remove("connected", "demo");
       if (connected && demoMode) {
@@ -3068,6 +3183,82 @@
     // ==========================================================
     // BUTTONS & CONSOLE INPUT
     // ==========================================================
+    // ==========================================================
+    // MANUAL D-PAD & SEMI-AUTOMATIC SERVO / PUMP CONTROLS
+    // ==========================================================
+    let manualHoldTimer = null;
+    let activeManualBtn = null;
+
+    function startManualHold(btn, cmd) {
+      if (!isAnyConnected()) return;
+      stopManualHold(false);
+      activeManualBtn = btn;
+      if (btn) btn.classList.add("holding");
+      $("manualStatusPill").textContent = `Active: ${cmd}`;
+      sendCommand(cmd);
+      manualHoldTimer = setInterval(() => {
+        if (isAnyConnected()) sendCommand(cmd);
+      }, 350);
+    }
+
+    function stopManualHold(sendStop = true) {
+      if (manualHoldTimer) {
+        clearInterval(manualHoldTimer);
+        manualHoldTimer = null;
+      }
+      if (activeManualBtn) {
+        activeManualBtn.classList.remove("holding");
+        activeManualBtn = null;
+      }
+      if (sendStop && isAnyConnected()) {
+        sendCommand("manual:stop");
+        $("manualStatusPill").textContent = "Stopped (manual:stop)";
+      }
+    }
+
+    document.querySelectorAll(".manual-btn").forEach((btn) => {
+      const cmd = btn.dataset.cmd;
+      btn.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        btn.setPointerCapture(e.pointerId);
+        startManualHold(btn, cmd);
+      });
+      btn.addEventListener("pointerup", () => stopManualHold(true));
+      btn.addEventListener("pointercancel", () => stopManualHold(true));
+      btn.addEventListener("lostpointercapture", () => {
+        if (activeManualBtn === btn) stopManualHold(true);
+      });
+    });
+
+    $("btnManualStop").addEventListener("click", () => stopManualHold(true));
+
+    document.querySelectorAll(".semi-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cmd = btn.dataset.cmd;
+        $("manualStatusPill").textContent = `Sent: ${cmd}`;
+        sendCommand(cmd);
+      });
+    });
+
+    // Optional keyboard arrow keys for desktop manual driving
+    const keyMap = { ArrowUp: "manual:fwd", ArrowDown: "manual:back", ArrowLeft: "manual:left", ArrowRight: "manual:right" };
+    let activeKey = null;
+    window.addEventListener("keydown", (e) => {
+      if (document.activeElement === cmdInput || !isAnyConnected()) return;
+      if (keyMap[e.key] && !e.repeat) {
+        e.preventDefault();
+        activeKey = e.key;
+        const btn = document.querySelector(`.manual-btn[data-cmd="${keyMap[e.key]}"]`);
+        startManualHold(btn, keyMap[e.key]);
+      }
+    });
+    window.addEventListener("keyup", (e) => {
+      if (e.key === activeKey) {
+        activeKey = null;
+        stopManualHold(true);
+      }
+    });
+
     btnStart.addEventListener("click", () => sendCommand("start"));
     btnStop.addEventListener("click", () => sendCommand("stop"));
     btnPhoto.addEventListener("click", () => sendCommand("photo"));
@@ -3183,6 +3374,26 @@
         processIncomingLine("IMG_B64_END");
       } else if (lower.startsWith("align:")) {
         appendLog(`PHOTO_CENTER_ALIGN: ${cmd.substring(6)}`, "log-state");
+      } else if (lower === "manual:fwd") {
+        updateStateBadge("STATE:MANUAL_FWD");
+      } else if (lower === "manual:back") {
+        updateStateBadge("STATE:MANUAL_BACK");
+      } else if (lower === "manual:left") {
+        updateStateBadge("STATE:MANUAL_LEFT");
+      } else if (lower === "manual:right") {
+        updateStateBadge("STATE:MANUAL_RIGHT");
+      } else if (lower === "manual:stop") {
+        updateStateBadge("ROVER STOPPED");
+      } else if (lower === "servo:up") {
+        processIncomingLine("STATE:PROBE_UP");
+      } else if (lower === "servo:down") {
+        processIncomingLine("STATE:PROBE_DOWN");
+      } else if (lower === "pump:on") {
+        processIncomingLine("STATE:WATERING");
+        processIncomingLine(`9,${simLat.toFixed(6)},${simLng.toFixed(6)},${simHdg},${simFront},${simLeft},${simRight},${simMoist},100,${simFert}`);
+      } else if (lower === "pump:off") {
+        processIncomingLine("STATE:PUMP_OFF");
+        processIncomingLine(`9,${simLat.toFixed(6)},${simLng.toFixed(6)},${simHdg},${simFront},${simLeft},${simRight},${simMoist},0,${simFert}`);
       }
     }
 
