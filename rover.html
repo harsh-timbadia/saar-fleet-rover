@@ -2475,6 +2475,12 @@
     let demoTick = 0;
     let simLat = 22.776800;
     let simLng = 86.144100;
+    let simHdg = 90;
+    let simFront = 250;
+    let simLeft = 65;
+    let simRight = 68;
+    let simMoist = 46;
+    let simFert = 64;
 
     function toggleDemoMode() {
       demoMode = !demoMode;
@@ -2487,21 +2493,27 @@
         appendLog("Demo simulation started. Click 'Start Rover'.", "log-state");
 
         demoTimer = setInterval(() => {
-          demoTick++;
-          const hdg = (90 + Math.round(Math.sin(demoTick * 0.14) * 18) + 360) % 360;
           if (demoRunning) {
-            const rad = (hdg * Math.PI) / 180;
+            demoTick++;
+            simHdg = (90 + Math.round(Math.sin(demoTick * 0.14) * 18) + 360) % 360;
+            const rad = (simHdg * Math.PI) / 180;
             simLat += Math.cos(rad) * 0.000004;
             simLng += Math.sin(rad) * 0.000004;
-          }
-          const front = demoRunning ? Math.max(24, Math.round(115 + Math.sin(demoTick * 0.2) * 90)) : 250;
-          const left = Math.round(52 + Math.cos(demoTick * 0.25) * 28);
-          const right = Math.round(55 - Math.cos(demoTick * 0.25) * 25);
-          const moist = Math.round(38 + Math.sin(demoTick * 0.1) * 18);
-          const fert = Math.round(64 + Math.cos(demoTick * 0.08) * 10);
-          const pump = (demoRunning && moist < 40) ? 100 : 0;
 
-          if (demoRunning && front < 30) {
+            simFront = Math.max(24, Math.round(115 + Math.sin(demoTick * 0.2) * 90));
+            simLeft = Math.round(52 + Math.cos(demoTick * 0.25) * 28);
+            simRight = Math.round(55 - Math.cos(demoTick * 0.25) * 25);
+
+            // Soil probe only updates periodically (~every 8s = 32 ticks) while driving
+            if (demoTick % 32 === 1) {
+              simMoist = Math.round(38 + Math.sin(demoTick * 0.1) * 18);
+              simFert = Math.round(64 + Math.cos(demoTick * 0.08) * 10);
+            }
+          }
+
+          const pump = (demoRunning && simMoist < 40) ? 100 : 0;
+
+          if (demoRunning && simFront < 30) {
             processIncomingLine("STATE:REVERSING_3S");
           } else if (demoRunning && pump === 100) {
             processIncomingLine("STATE:WATERING");
@@ -2509,7 +2521,7 @@
             updateStateBadge("ROVER STARTED");
           }
 
-          processIncomingLine(`9,${simLat.toFixed(6)},${simLng.toFixed(6)},${hdg},${front},${left},${right},${moist},${pump},${fert}`);
+          processIncomingLine(`9,${simLat.toFixed(6)},${simLng.toFixed(6)},${simHdg},${simFront},${simLeft},${simRight},${simMoist},${pump},${simFert}`);
         }, 250);
       } else {
         clearInterval(demoTimer);
@@ -2531,6 +2543,7 @@
       } else if (lower === "stop") {
         demoRunning = false;
         processIncomingLine("ROVER STOPPED");
+        processIncomingLine(`9,${simLat.toFixed(6)},${simLng.toFixed(6)},${simHdg},${simFront},${simLeft},${simRight},${simMoist},0,${simFert}`);
       } else if (lower === "photo") {
         const c = document.createElement("canvas");
         c.width = 160;
