@@ -2368,6 +2368,7 @@
         const rowCandidates = [];
         const rs = new Float32Array(W_IN);
         const grad = new Float32Array(W_IN);
+        let obstacleRows = 0;
 
         for (let y = y0; y < y1; y++) {
           const rowOff = y * W_IN;
@@ -2416,12 +2417,52 @@
           }
 
           if ((rx - lx) >= 10 && minGrad < -0.005 && maxGrad > 0.005) {
+            // Check inside [lx, rx] for any foreground obstacle (higher disparity than floor rMin)
+            let peakWall = rMin;
+            for (let x = 0; x < W_IN; x++) {
+              if (rs[x] > peakWall) peakWall = rs[x];
+            }
+            const obsThr = rMin + Math.max(0.45, 0.45 * (peakWall - rMin));
+
+            let hasInternalObstacle = false;
+            for (let x = lx + 2; x <= rx - 2; x++) {
+              if (rs[x] > obsThr) {
+                hasInternalObstacle = true;
+                break;
+              }
+            }
+
+            let bestLx = lx;
+            let bestRx = rx;
+            if (hasInternalObstacle) {
+              obstacleRows++;
+              // Pick widest clear gap inside [lx, rx] where rs[x] <= obsThr
+              let bLen = 0, bStart = lx, cStart = -1;
+              for (let x = lx; x <= rx + 1; x++) {
+                const open = x <= rx && rs[x] <= obsThr;
+                if (open) {
+                  if (cStart === -1) cStart = x;
+                } else if (cStart !== -1) {
+                  const len = x - cStart;
+                  if (len > bLen) {
+                    bLen = len;
+                    bStart = cStart;
+                  }
+                  cStart = -1;
+                }
+              }
+              if (bLen >= 8) {
+                bestLx = bStart;
+                bestRx = bStart + bLen - 1;
+              }
+            }
+
             rowCandidates.push({
               y: y * sy,
-              x1: lx * sx,
-              x2: rx * sx,
-              center: ((lx + rx) / 2) * sx,
-              len: (rx - lx) * sx
+              x1: bestLx * sx,
+              x2: bestRx * sx,
+              center: ((bestLx + bestRx) / 2) * sx,
+              len: (bestRx - bestLx) * sx
             });
           }
         }
@@ -2471,7 +2512,8 @@
         }
 
         const confPct = Math.round((inlierCount / Math.max(1, y1 - y0)) * 100);
-        $("analyzerMetaLine").textContent = `Local AI Depth-V2 • ${dtMs}ms • ${confPct}% path fit`;
+        const obsWarn = obstacleRows > Math.max(4, (y1 - y0) * 0.18) ? " • ⚠ OBSTACLE ROUTED" : "";
+        $("analyzerMetaLine").textContent = `Local AI Depth-V2 • ${dtMs}ms • ${confPct}% fit${obsWarn}`;
         lastDetectedCorridor = { roiY: Math.floor(dispH * 0.42), roiH: Math.floor(dispH * 0.48), bandSamples, fitLine };
         updateOffsetUI(offset, $("autoAlignChk").checked, false);
       } catch (err) {
