@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#ffe600" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23ffe600' stroke='%231c190d' stroke-width='4'/%3E%3Ctext x='50%25' y='55%25' dominant-baseline='middle' text-anchor='middle' font-family='system-ui,sans-serif' font-weight='900' font-size='28' fill='%231c190d'%3ESF%3C/text%3E%3C/svg%3E" />
   <title>SAAR-Fleet — Smart Autonomous Agro &amp; Response Rover</title>
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
   <style>
     :root {
       --bg: #fffdf4;
@@ -1148,20 +1149,30 @@
                 </div>
               </div>
 
+              <div id="aiModelPill" style="font-size:0.74rem;font-family:var(--mono);font-weight:700;padding:6px 9px;border-radius:8px;background:#fffdf4;border:1.5px solid var(--border);color:var(--muted);">
+                🧠 Local AI (26 MB): Loading...
+              </div>
+
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
-                <select id="pathPolarity" title="Auto Smart detects crop rows or B/W paths">
-                  <option value="auto" selected>Auto (Smart Path)</option>
+                <select id="pathPolarity" title="Local AI Depth-V2 or Fast CV modes">
+                  <option value="ai" selected>Local AI (Depth-V2)</option>
+                  <option value="auto">Fast CV (Auto)</option>
                   <option value="soil">Crop Row / Soil</option>
                   <option value="bright">Bright Path</option>
                   <option value="dark">Dark Path</option>
                 </select>
-                <select id="bwThreshMode" title="B/W threshold sensitivity">
-                  <option value="auto" selected>Auto Thresh</option>
-                  <option value="90">Thresh 90</option>
-                  <option value="125">Thresh 125</option>
-                  <option value="160">Thresh 160</option>
+                <select id="viewModeSelect" title="Display Photo or Local AI Depth Map">
+                  <option value="photo" selected>View: Photo</option>
+                  <option value="depth">View: AI Depth</option>
                 </select>
               </div>
+
+              <select id="bwThreshMode" title="Fast CV threshold sensitivity (used when not in Local AI mode)">
+                <option value="auto" selected>CV Thresh: Auto</option>
+                <option value="90">CV Thresh: 90</option>
+                <option value="125">CV Thresh: 125</option>
+                <option value="160">CV Thresh: 160</option>
+              </select>
 
               <label class="checkbox-row">
                 <input id="autoAlignChk" type="checkbox" checked />
@@ -2182,10 +2193,288 @@
     }
 
     // ==========================================================
-    // B/W PHOTO CENTER-PATH ANALYZER & INTERACTIVE OFFSET
+    // LOCAL ON-DEVICE AI MODEL (DEPTH-ANYTHING-V2-SMALL, 26 MB)
+    // + FAST CV FALLBACK
     // ==========================================================
     let loadedImageEl = null;
-    let lastDetectedCorridor = null; // { roiY, roiH, leftEdges, rightEdges }
+    let lastDetectedCorridor = null;
+    let lastDepthCanvas = null;
+
+    let aiSession = null;
+    let aiLoading = false;
+    let aiFailed = false;
+    let aiBusy = false;
+    let aiPendingImg = null;
+
+    const AI_MODEL_LOCAL = "./models/depth-v2-small/model_quantized.onnx";
+    const AI_MODEL_REMOTE = "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx";
+
+    async function fetchModelBufferWithCache() {
+      const urls = location.protocol === "file:" ? [AI_MODEL_REMOTE] : [AI_MODEL_LOCAL, AI_MODEL_REMOTE];
+      const cacheName = "saar-local-ai-v1";
+
+      if ("caches" in window && location.protocol !== "file:") {
+        try {
+          const cache = await caches.open(cacheName);
+          for (const u of urls) {
+            const hit = await cache.match(u);
+            if (hit) {
+              $("aiModelPill").textContent = "🧠 Local AI (26 MB): Loading from device cache...";
+              return await hit.arrayBuffer();
+            }
+          }
+          for (const u of urls) {
+            try {
+              const resp = await fetch(u);
+              if (resp.ok) {
+                await cache.put(u, resp.clone());
+                return await resp.arrayBuffer();
+              }
+            } catch (_) {}
+          }
+        } catch (_) {}
+      }
+
+      for (const u of urls) {
+        try {
+          const resp = await fetch(u);
+          if (resp.ok) return await resp.arrayBuffer();
+        } catch (_) {}
+      }
+      throw new Error("Could not fetch 26 MB ONNX model");
+    }
+
+    async function initLocalAiModel() {
+      if (aiSession || aiLoading) return;
+      if (typeof ort === "undefined") {
+        aiFailed = true;
+        $("aiModelPill").textContent = "⚡ Local AI unavailable (using Fast CV)";
+        return;
+      }
+
+      aiLoading = true;
+      const pill = $("aiModelPill");
+      pill.textContent = "🧠 Local AI (26 MB): Downloading & caching...";
+
+      try {
+        ort.env.wasm.numThreads = 1;
+        ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+
+        const modelBuf = await fetchModelBufferWithCache();
+        pill.textContent = "🧠 Local AI (26 MB): Initializing WASM...";
+        aiSession = await ort.InferenceSession.create(modelBuf, { executionProviders: ["wasm"] });
+
+        pill.textContent = "🧠 Local AI Ready (Depth-V2 • 26 MB)";
+        pill.style.background = "#dcfce7";
+        pill.style.borderColor = "#16a34a";
+        pill.style.color = "#14532d";
+        appendLog("Local AI model (Depth-V2 Small, 26 MB) loaded on device.", "log-state");
+
+        if (loadedImageEl && $("pathPolarity").value === "ai") {
+          analyzeLoadedImage(loadedImageEl);
+        }
+      } catch (err) {
+        aiFailed = true;
+        pill.textContent = "⚡ Local AI offline (using Fast CV)";
+        pill.style.background = "#fef08a";
+        pill.style.color = "#713f12";
+        appendLog(`Local AI load failed (${err.message}); using Fast CV fallback.`, "log-err");
+        if (loadedImageEl) analyzeWithFastCV(loadedImageEl);
+      } finally {
+        aiLoading = false;
+      }
+    }
+
+    async function analyzeWithLocalAi(img) {
+      if (!aiSession) {
+        analyzeWithFastCV(img);
+        return;
+      }
+      if (aiBusy) {
+        aiPendingImg = img;
+        return;
+      }
+
+      aiBusy = true;
+      $("analyzerMetaLine").textContent = "🧠 Running Local AI inference on device...";
+
+      try {
+        const W_IN = 336;
+        const H_IN = 196;
+        const off = document.createElement("canvas");
+        off.width = W_IN;
+        off.height = H_IN;
+        const octx = off.getContext("2d", { willReadFrequently: true });
+        octx.drawImage(img, 0, 0, W_IN, H_IN);
+        const rgba = octx.getImageData(0, 0, W_IN, H_IN).data;
+
+        const mean = [0.485, 0.456, 0.406];
+        const std = [0.229, 0.224, 0.225];
+        const plane = W_IN * H_IN;
+        const floatIn = new Float32Array(3 * plane);
+
+        for (let p = 0; p < plane; p++) {
+          const i = p * 4;
+          floatIn[p]             = (rgba[i] / 255 - mean[0]) / std[0];
+          floatIn[plane + p]     = (rgba[i + 1] / 255 - mean[1]) / std[1];
+          floatIn[2 * plane + p] = (rgba[i + 2] / 255 - mean[2]) / std[2];
+        }
+
+        const t0 = performance.now();
+        const inputName = aiSession.inputNames[0] || "pixel_values";
+        const results = await aiSession.run({
+          [inputName]: new ort.Tensor("float32", floatIn, [1, 3, H_IN, W_IN])
+        });
+        const outTensor = results[aiSession.outputNames[0]];
+        const depth = outTensor.data;
+        const dtMs = Math.round(performance.now() - t0);
+
+        // Render depth visualization canvas for View: AI Depth mode
+        let dMin = Infinity, dMax = -Infinity;
+        for (let i = 0; i < depth.length; i++) {
+          if (depth[i] < dMin) dMin = depth[i];
+          if (depth[i] > dMax) dMax = depth[i];
+        }
+        const dSpan = Math.max(1e-5, dMax - dMin);
+        const dCan = document.createElement("canvas");
+        dCan.width = W_IN;
+        dCan.height = H_IN;
+        const dCtx = dCan.getContext("2d");
+        const dImg = dCtx.createImageData(W_IN, H_IN);
+        for (let i = 0; i < plane; i++) {
+          const v = Math.max(0, Math.min(255, Math.round(((depth[i] - dMin) / dSpan) * 255)));
+          const q = i * 4;
+          dImg.data[q] = v;
+          dImg.data[q + 1] = Math.round(v * 0.85);
+          dImg.data[q + 2] = 255 - Math.round(v * 0.65);
+          dImg.data[q + 3] = 255;
+        }
+        dCtx.putImageData(dImg, 0, 0);
+        lastDepthCanvas = dCan;
+
+        // Compute display canvas size
+        const maxW = 480;
+        const scale = img.width > maxW ? (maxW / img.width) : 1;
+        const dispW = Math.max(1, Math.round(img.width * scale));
+        const dispH = Math.max(1, Math.round(img.height * scale));
+        const sx = dispW / W_IN;
+        const sy = dispH / H_IN;
+
+        // Symmetric wall-base valley finder across rows y = 0.35..0.85 * H_IN
+        const y0 = Math.floor(H_IN * 0.35);
+        const y1 = Math.floor(H_IN * 0.85);
+        const margin = Math.max(4, Math.floor(W_IN * 0.08));
+        const rowCandidates = [];
+
+        for (let y = y0; y < y1; y++) {
+          const rowOff = y * W_IN;
+          let minIdx = margin;
+          let rMin = depth[rowOff + margin];
+          for (let x = margin + 1; x < W_IN - margin; x++) {
+            if (depth[rowOff + x] < rMin) {
+              rMin = depth[rowOff + x];
+              minIdx = x;
+            }
+          }
+
+          let peakL = rMin;
+          for (let x = 0; x <= minIdx; x++) {
+            if (depth[rowOff + x] > peakL) peakL = depth[rowOff + x];
+          }
+          let peakR = rMin;
+          for (let x = minIdx; x < W_IN; x++) {
+            if (depth[rowOff + x] > peakR) peakR = depth[rowOff + x];
+          }
+
+          let wallH = Math.min(peakL - rMin, peakR - rMin);
+          if (wallH < 0.15) wallH = Math.max(peakL - rMin, peakR - rMin);
+          if (wallH < 0.15) continue;
+
+          const thr = rMin + 0.35 * wallH;
+          let lx = minIdx;
+          while (lx > 0 && depth[rowOff + lx - 1] <= thr) lx--;
+          let rx = minIdx;
+          while (rx < W_IN - 1 && depth[rowOff + rx + 1] <= thr) rx++;
+
+          if ((rx - lx) >= 6) {
+            rowCandidates.push({
+              y: y * sy,
+              x1: lx * sx,
+              x2: rx * sx,
+              center: ((lx + rx) / 2) * sx,
+              len: (rx - lx) * sx
+            });
+          }
+        }
+
+        let offset = 0;
+        let bandSamples = [];
+        let fitLine = null;
+        let inlierCount = 0;
+
+        if (rowCandidates.length > 0) {
+          const sorted = rowCandidates.map((r) => r.center).sort((a, b) => a - b);
+          const med = sorted[Math.floor(sorted.length / 2)];
+          const tol = dispW * 0.14;
+          const inliers = rowCandidates.filter((r) => Math.abs(r.center - med) <= tol);
+          inlierCount = inliers.length;
+
+          if (inliers.length > 0) {
+            let sumW = 0, sumY = 0, sumX = 0, sumYY = 0, sumYX = 0;
+            for (let i = 0; i < inliers.length; i++) {
+              const r = inliers[i];
+              sumW += 1;
+              sumY += r.y;
+              sumX += r.center;
+              sumYY += r.y * r.y;
+              sumYX += r.y * r.center;
+              if (i % 2 === 0) bandSamples.push({ y: r.y, x1: r.x1, x2: r.x2 });
+            }
+
+            const meanY = sumY / sumW;
+            const meanX = sumX / sumW;
+            const denom = sumYY - sumW * meanY * meanY;
+            const slope = Math.abs(denom) > 1e-3 ? (sumYX - sumW * meanY * meanX) / denom : 0;
+            const intercept = meanX - slope * meanY;
+
+            const yTop = dispH * 0.42;
+            const yBot = dispH * 0.88;
+            fitLine = {
+              xTop: Math.max(0, Math.min(dispW, slope * yTop + intercept)),
+              yTop,
+              xBot: Math.max(0, Math.min(dispW, slope * yBot + intercept)),
+              yBot
+            };
+
+            const norm = ((meanX / dispW) - 0.5) * 200;
+            offset = Math.max(-100, Math.min(100, Math.round(norm)));
+          }
+        }
+
+        const confPct = Math.round((inlierCount / Math.max(1, y1 - y0)) * 100);
+        $("analyzerMetaLine").textContent = `Local AI Depth-V2 • ${dtMs}ms • ${confPct}% path fit`;
+        lastDetectedCorridor = { roiY: Math.floor(dispH * 0.42), roiH: Math.floor(dispH * 0.48), bandSamples, fitLine };
+        updateOffsetUI(offset, $("autoAlignChk").checked, false);
+      } catch (err) {
+        appendLog(`Local AI inference error (${err.message}); falling back to Fast CV.`, "log-err");
+        analyzeWithFastCV(img);
+      } finally {
+        aiBusy = false;
+        if (aiPendingImg) {
+          const nextImg = aiPendingImg;
+          aiPendingImg = null;
+          analyzeWithLocalAi(nextImg);
+        }
+      }
+    }
+
+    function analyzeLoadedImage(img) {
+      if ($("pathPolarity").value === "ai" && aiSession && !aiFailed) {
+        analyzeWithLocalAi(img);
+      } else {
+        analyzeWithFastCV(img);
+      }
+    }
 
     function computeOtsuThreshold(lumArr) {
       const hist = new Int32Array(256);
@@ -2254,7 +2543,7 @@
       }
     }
 
-    function analyzeLoadedImage(img) {
+    function analyzeWithFastCV(img) {
       const canvas = $("photoCanvas");
       const ctx = canvas.getContext("2d", { willReadFrequently: true });
       const maxW = 480;
@@ -2311,7 +2600,7 @@
         }
       }
 
-      const polarity = $("pathPolarity").value;
+      const polarity = $("pathPolarity").value === "ai" ? "auto" : $("pathPolarity").value;
       const threshMode = $("bwThreshMode").value;
       const greenRatio = totalPx > 0 ? greenCount / totalPx : 0;
       const useSoilMask = polarity === "soil" || (polarity === "auto" && greenRatio >= 0.10 && greenRatio <= 0.88);
@@ -2475,7 +2764,11 @@
       const h = Math.max(1, Math.round(img.height * scale));
       canvas.width = w;
       canvas.height = h;
-      ctx.drawImage(img, 0, 0, w, h);
+      if ($("viewModeSelect").value === "depth" && lastDepthCanvas) {
+        ctx.drawImage(lastDepthCanvas, 0, 0, w, h);
+      } else {
+        ctx.drawImage(img, 0, 0, w, h);
+      }
 
       canvas.style.display = "block";
       $("photoPlaceholder").style.display = "none";
@@ -2536,6 +2829,7 @@
       const img = new Image();
       img.onload = () => {
         loadedImageEl = img;
+        lastDepthCanvas = null;
         analyzeLoadedImage(img);
       };
       img.onerror = () => {
@@ -2610,6 +2904,12 @@
 
     $("pathPolarity").addEventListener("change", () => {
       if (loadedImageEl) analyzeLoadedImage(loadedImageEl);
+    });
+
+    $("viewModeSelect").addEventListener("change", () => {
+      if (loadedImageEl) {
+        drawPhotoWithOverlay(loadedImageEl, parseInt($("manualOffsetSlider").value, 10) || 0);
+      }
     });
 
     $("bwThreshMode").addEventListener("change", () => {
@@ -2827,6 +3127,7 @@
 
     btnDemo.addEventListener("click", toggleDemoMode);
     drawTrailCanvas();
+    initLocalAiModel();
   </script>
 </body>
 </html>
