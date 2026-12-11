@@ -1120,6 +1120,7 @@
                   <div class="offset-meter-center"></div>
                   <div id="offsetMeterDot" class="offset-meter-dot"></div>
                 </div>
+                <div id="analyzerMetaLine" style="font-size:0.68rem;color:var(--muted);font-family:var(--mono);margin-top:4px;">Mode: Auto • Waiting for image</div>
               </div>
 
               <div class="slider-row">
@@ -2264,14 +2265,14 @@
       canvas.height = h;
       ctx.drawImage(img, 0, 0, w, h);
 
-      const roiY = Math.floor(h * 0.45);
-      const roiH = Math.max(1, Math.floor(h * 0.95) - roiY);
+      const roiY = Math.floor(h * 0.42);
+      const roiH = Math.max(1, Math.floor(h * 0.96) - roiY);
       const imgData = ctx.getImageData(0, roiY, w, roiH);
       const data = imgData.data;
 
       const totalPx = w * roiH;
       const lumArr = new Uint8Array(totalPx);
-      const exgArr = new Uint8Array(totalPx);
+      const vegArr = new Uint8Array(totalPx);
       let greenCount = 0;
 
       for (let i = 0, p = 0; i < data.length; i += 4, p++) {
@@ -2279,45 +2280,65 @@
         const g = data[i + 1];
         const b = data[i + 2];
         lumArr[p] = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
-        const exg = Math.max(0, Math.min(255, 2 * g - r - b));
-        exgArr[p] = exg;
-        if (exg >= 18) greenCount++;
+        // Excess Green minus Excess Red (ExG - ExR) biased around 128 for soil vs foliage
+        const exgExr = Math.round(128 + (3 * g - 2.4 * r - b));
+        vegArr[p] = Math.max(0, Math.min(255, exgExr));
+        if ((2 * g - r - b) >= 18) greenCount++;
       }
 
       const polarity = $("pathPolarity").value;
       const threshMode = $("bwThreshMode").value;
       const greenRatio = totalPx > 0 ? greenCount / totalPx : 0;
-      const useSoilMask = polarity === "soil" || (polarity === "auto" && greenRatio >= 0.12 && greenRatio <= 0.88);
+      const useSoilMask = polarity === "soil" || (polarity === "auto" && greenRatio >= 0.10 && greenRatio <= 0.88);
 
       const thresh = useSoilMask
-        ? Math.max(14, computeOtsuThreshold(exgArr))
+        ? Math.min(142, Math.max(118, computeOtsuThreshold(vegArr)))
         : (threshMode === "auto" ? computeOtsuThreshold(lumArr) : (parseInt(threshMode, 10) || 120));
 
-      // Find widest contiguous open-path run per row in the ROI
-      const minRun = Math.max(4, Math.floor(w * 0.06));
-      let weightedCenterSum = 0;
-      let totalRunWeight = 0;
+      // 1D morphological closing radius bridges small weeds/stones inside the track
+      const closeR = Math.max(2, Math.floor(w * 0.015));
+      const minRun = Math.max(6, Math.floor(w * 0.08));
+      const rowMask = new Uint8Array(w);
+      const dilated = new Uint8Array(w);
+      const closed = new Uint8Array(w);
+      const rowCandidates = [];
       let fullWidthRows = 0;
-      const bandSamples = [];
 
       for (let y = 0; y < roiH; y++) {
+        const rowOff = y * w;
+        for (let x = 0; x < w; x++) {
+          const p = rowOff + x;
+          if (useSoilMask) {
+            rowMask[x] = (vegArr[p] <= thresh && lumArr[p] >= 16) ? 1 : 0;
+          } else if (polarity === "dark") {
+            rowMask[x] = lumArr[p] <= thresh ? 1 : 0;
+          } else {
+            rowMask[x] = lumArr[p] >= thresh ? 1 : 0;
+          }
+        }
+
+        // Fast 1D dilation + erosion (closing)
+        for (let x = 0; x < w; x++) {
+          const a = Math.max(0, x - closeR);
+          const b = Math.min(w - 1, x + closeR);
+          let v = 0;
+          for (let k = a; k <= b; k++) { if (rowMask[k]) { v = 1; break; } }
+          dilated[x] = v;
+        }
+        for (let x = 0; x < w; x++) {
+          const a = Math.max(0, x - closeR);
+          const b = Math.min(w - 1, x + closeR);
+          let v = 1;
+          for (let k = a; k <= b; k++) { if (!dilated[k]) { v = 0; break; } }
+          closed[x] = v;
+        }
+
+        // Widest contiguous run
         let bestLen = 0;
         let bestStart = 0;
         let curStart = -1;
-
         for (let x = 0; x <= w; x++) {
-          let isOpen = false;
-          if (x < w) {
-            const p = y * w + x;
-            if (useSoilMask) {
-              isOpen = exgArr[p] <= thresh && lumArr[p] >= 18;
-            } else if (polarity === "dark") {
-              isOpen = lumArr[p] <= thresh;
-            } else {
-              isOpen = lumArr[p] >= thresh;
-            }
-          }
-          if (isOpen) {
+          if (x < w && closed[x]) {
             if (curStart === -1) curStart = x;
           } else if (curStart !== -1) {
             const len = x - curStart;
@@ -2330,24 +2351,68 @@
         }
 
         if (bestLen >= minRun) {
-          if (bestLen >= w * 0.9) fullWidthRows++;
-          const rowCenter = bestStart + bestLen / 2;
-          weightedCenterSum += rowCenter * bestLen;
-          totalRunWeight += bestLen;
-          if (y % 4 === 0) {
-            bandSamples.push({ y: roiY + y, x1: bestStart, x2: bestStart + bestLen });
-          }
+          if (bestLen >= w * 0.90) fullWidthRows++;
+          rowCandidates.push({
+            y: roiY + y,
+            x1: bestStart,
+            x2: bestStart + bestLen,
+            center: bestStart + bestLen / 2,
+            len: bestLen
+          });
         }
       }
 
       let offset = 0;
-      if (totalRunWeight > 0 && fullWidthRows < roiH * 0.85) {
-        const cx = weightedCenterSum / totalRunWeight;
-        const norm = ((cx / w) - 0.5) * 200;
-        offset = Math.max(-100, Math.min(100, Math.round(norm)));
+      let bandSamples = [];
+      let inlierCount = 0;
+      let fitLine = null;
+
+      if (rowCandidates.length > 0 && fullWidthRows < roiH * 0.85) {
+        const sortedCenters = rowCandidates.map((r) => r.center).sort((a, b) => a - b);
+        const medianCenter = sortedCenters[Math.floor(sortedCenters.length / 2)];
+        const tol = w * 0.14;
+        const inliers = rowCandidates.filter((r) => Math.abs(r.center - medianCenter) <= tol);
+        inlierCount = inliers.length;
+
+        if (inliers.length > 0) {
+          // Weighted linear perspective fit: center(y) = slope * y + intercept
+          let sumW = 0, sumY = 0, sumX = 0, sumYY = 0, sumYX = 0;
+          for (let i = 0; i < inliers.length; i++) {
+            const r = inliers[i];
+            const wt = r.len;
+            sumW += wt;
+            sumY += wt * r.y;
+            sumX += wt * r.center;
+            sumYY += wt * r.y * r.y;
+            sumYX += wt * r.y * r.center;
+            if (i % 3 === 0) bandSamples.push({ y: r.y, x1: r.x1, x2: r.x2 });
+          }
+
+          const meanY = sumY / sumW;
+          const meanX = sumX / sumW;
+          const denom = sumYY - sumW * meanY * meanY;
+          const slope = Math.abs(denom) > 1e-3 ? (sumYX - sumW * meanY * meanX) / denom : 0;
+          const intercept = meanX - slope * meanY;
+
+          // Evaluate target lookahead near upper-mid ROI (horizon aim) & bottom start
+          const yTop = roiY + Math.floor(roiH * 0.12);
+          const yBot = roiY + roiH;
+          const xTop = Math.max(0, Math.min(w, slope * yTop + intercept));
+          const xBot = Math.max(0, Math.min(w, slope * yBot + intercept));
+          fitLine = { xTop, yTop, xBot, yBot };
+
+          // Steering offset compares the lookahead corridor centerline to camera center
+          const cx = meanX;
+          const norm = ((cx / w) - 0.5) * 200;
+          offset = Math.max(-100, Math.min(100, Math.round(norm)));
+        }
       }
 
-      lastDetectedCorridor = { roiY, roiH, bandSamples };
+      const confPct = roiH > 0 ? Math.round((inlierCount / roiH) * 100) : 0;
+      const modeTag = useSoilMask ? "Crop ExG-ExR" : (polarity === "dark" ? "B/W Dark" : "B/W Otsu");
+      $("analyzerMetaLine").textContent = `${modeTag} (T=${thresh}) • ${confPct}% row fit`;
+
+      lastDetectedCorridor = { roiY, roiH, bandSamples, fitLine };
       updateOffsetUI(offset, $("autoAlignChk").checked, false);
     }
 
@@ -2367,7 +2432,7 @@
 
       // Show detected open-corridor band subtly
       if (lastDetectedCorridor && lastDetectedCorridor.bandSamples.length > 0) {
-        ctx.fillStyle = "rgba(57, 197, 207, 0.22)";
+        ctx.fillStyle = "rgba(57, 197, 207, 0.24)";
         for (const s of lastDetectedCorridor.bandSamples) {
           ctx.fillRect(s.x1, s.y, s.x2 - s.x1, 3);
         }
@@ -2385,6 +2450,18 @@
       ctx.moveTo(midX, 0);
       ctx.lineTo(midX, h);
       ctx.stroke();
+
+      // Perspective fit centerline (if auto-detected)
+      if (lastDetectedCorridor && lastDetectedCorridor.fitLine) {
+        const f = lastDetectedCorridor.fitLine;
+        ctx.strokeStyle = "rgba(57, 197, 207, 0.9)";
+        ctx.setLineDash([6, 4]);
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(f.xBot, f.yBot);
+        ctx.lineTo(f.xTop, f.yTop);
+        ctx.stroke();
+      }
 
       // Steering vector line in Sun Neon Yellow
       ctx.strokeStyle = "#ffe600";
