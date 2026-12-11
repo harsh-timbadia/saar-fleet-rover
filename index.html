@@ -2360,43 +2360,62 @@
         const sx = dispW / W_IN;
         const sy = dispH / H_IN;
 
-        // Symmetric wall-base valley finder across rows y = 0.35..0.85 * H_IN
-        const y0 = Math.floor(H_IN * 0.35);
+        // Depth-gradient wall-edge valley finder across rows y = 0.38..0.85 * H_IN
+        const y0 = Math.floor(H_IN * 0.38);
         const y1 = Math.floor(H_IN * 0.85);
-        const margin = Math.max(4, Math.floor(W_IN * 0.08));
+        const margin = Math.max(4, Math.floor(W_IN * 0.06));
+        const pad = Math.max(4, Math.floor(W_IN * 0.05));
         const rowCandidates = [];
+        const rs = new Float32Array(W_IN);
+        const grad = new Float32Array(W_IN);
 
         for (let y = y0; y < y1; y++) {
           const rowOff = y * W_IN;
+          // 7-tap horizontal smooth
+          for (let x = 0; x < W_IN; x++) {
+            const a = Math.max(0, x - 3);
+            const b = Math.min(W_IN - 1, x + 3);
+            let s = 0;
+            for (let k = a; k <= b; k++) s += depth[rowOff + k];
+            rs[x] = s / (b - a + 1);
+          }
+          for (let x = 1; x < W_IN - 1; x++) {
+            grad[x] = (rs[x + 1] - rs[x - 1]) * 0.5;
+          }
+          grad[0] = rs[1] - rs[0];
+          grad[W_IN - 1] = rs[W_IN - 1] - rs[W_IN - 2];
+
           let minIdx = margin;
-          let rMin = depth[rowOff + margin];
+          let rMin = rs[margin];
           for (let x = margin + 1; x < W_IN - margin; x++) {
-            if (depth[rowOff + x] < rMin) {
-              rMin = depth[rowOff + x];
+            if (rs[x] < rMin) {
+              rMin = rs[x];
               minIdx = x;
             }
           }
 
-          let peakL = rMin;
-          for (let x = 0; x <= minIdx; x++) {
-            if (depth[rowOff + x] > peakL) peakL = depth[rowOff + x];
+          const lEnd = Math.max(margin + 1, Math.min(W_IN - margin, minIdx + pad));
+          const rStart = Math.min(W_IN - margin - 1, Math.max(margin, minIdx - pad));
+
+          let lx = margin;
+          let minGrad = grad[margin];
+          for (let x = margin + 1; x < lEnd; x++) {
+            if (grad[x] < minGrad) {
+              minGrad = grad[x];
+              lx = x;
+            }
           }
-          let peakR = rMin;
-          for (let x = minIdx; x < W_IN; x++) {
-            if (depth[rowOff + x] > peakR) peakR = depth[rowOff + x];
+
+          let rx = rStart;
+          let maxGrad = grad[rStart];
+          for (let x = rStart + 1; x < W_IN - margin; x++) {
+            if (grad[x] > maxGrad) {
+              maxGrad = grad[x];
+              rx = x;
+            }
           }
 
-          let wallH = Math.min(peakL - rMin, peakR - rMin);
-          if (wallH < 0.15) wallH = Math.max(peakL - rMin, peakR - rMin);
-          if (wallH < 0.15) continue;
-
-          const thr = rMin + 0.35 * wallH;
-          let lx = minIdx;
-          while (lx > 0 && depth[rowOff + lx - 1] <= thr) lx--;
-          let rx = minIdx;
-          while (rx < W_IN - 1 && depth[rowOff + rx + 1] <= thr) rx++;
-
-          if ((rx - lx) >= 6) {
+          if ((rx - lx) >= 10 && minGrad < -0.005 && maxGrad > 0.005) {
             rowCandidates.push({
               y: y * sy,
               x1: lx * sx,
