@@ -647,6 +647,10 @@
     .canvas-box canvas {
       max-width: 100%;
       max-height: 320px;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      touch-action: none;
       border-radius: 6px;
       display: none;
     }
@@ -1457,7 +1461,18 @@
         document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
         btn.classList.add("active");
         $(btn.dataset.tab).classList.add("active");
+        if (btn.dataset.tab === "tab-live") {
+          requestAnimationFrame(() => {
+            drawTrailCanvas();
+            drawSoilChart();
+          });
+        }
       });
+    });
+
+    window.addEventListener("resize", () => {
+      drawTrailCanvas();
+      drawSoilChart();
     });
 
     btnFullscreen.addEventListener("click", () => {
@@ -1523,6 +1538,11 @@
         connText.textContent = modeLabel;
       } else {
         connText.textContent = "Disconnected";
+        statePill.classList.remove("warning", "danger", "active");
+        statePill.textContent = "IDLE / STOPPED";
+        const pumpEl = $("pumpStatus");
+        pumpEl.textContent = "OFF";
+        pumpEl.className = "pump-status pump-off";
       }
     }
 
@@ -2162,10 +2182,43 @@
     // B/W PHOTO CENTER-PATH ANALYZER & INTERACTIVE OFFSET
     // ==========================================================
     let loadedImageEl = null;
+    let lastDetectedCorridor = null; // { roiY, roiH, leftEdges, rightEdges }
 
-    function updateOffsetUI(offset, sendIfAuto = false) {
+    function computeOtsuThreshold(lumArr) {
+      const hist = new Int32Array(256);
+      for (let i = 0; i < lumArr.length; i++) {
+        hist[lumArr[i]]++;
+      }
+      const total = lumArr.length;
+      let sum = 0;
+      for (let t = 0; t < 256; t++) sum += t * hist[t];
+
+      let sumB = 0;
+      let wB = 0;
+      let maxVar = -1;
+      let bestThresh = 128;
+
+      for (let t = 0; t < 256; t++) {
+        wB += hist[t];
+        if (wB === 0) continue;
+        const wF = total - wB;
+        if (wF === 0) break;
+        sumB += t * hist[t];
+        const mB = sumB / wB;
+        const mF = (sum - sumB) / wF;
+        const betweenVar = wB * wF * (mB - mF) * (mB - mF);
+        if (betweenVar > maxVar) {
+          maxVar = betweenVar;
+          bestThresh = t;
+        }
+      }
+      return bestThresh;
+    }
+
+    function updateOffsetUI(offset, sendIfAuto = false, clearBand = false) {
       const clamped = Math.max(-100, Math.min(100, Math.round(Number(offset) || 0)));
       const label = clamped > 0 ? `+${clamped}` : `${clamped}`;
+      if (clearBand) lastDetectedCorridor = null;
 
       $("detectedOffsetVal").textContent = label;
       $("manualOffsetSlider").value = clamped;
@@ -2210,53 +2263,71 @@
       ctx.drawImage(img, 0, 0, w, h);
 
       const roiY = Math.floor(h * 0.45);
-      const roiH = Math.max(1, h - roiY);
+      const roiH = Math.max(1, Math.floor(h * 0.95) - roiY);
       const imgData = ctx.getImageData(0, roiY, w, roiH);
       const data = imgData.data;
 
-      const polarity = $("pathPolarity").value;
-      const threshMode = $("bwThreshMode").value;
-
-      let thresh = 120;
-      if (threshMode === "auto") {
-        let sumLum = 0;
-        const totalPx = w * roiH;
-        for (let i = 0; i < data.length; i += 4) {
-          sumLum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-        }
-        const meanLum = totalPx > 0 ? sumLum / totalPx : 128;
-        thresh = polarity === "bright" ? Math.min(220, meanLum + 12) : Math.max(35, meanLum - 12);
-      } else {
-        thresh = parseInt(threshMode, 10) || 120;
+      const lumArr = new Uint8Array(w * roiH);
+      for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+        lumArr[p] = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
       }
 
-      let weightedX = 0;
-      let totalWeight = 0;
+      const polarity = $("pathPolarity").value;
+      const threshMode = $("bwThreshMode").value;
+      const thresh = threshMode === "auto"
+        ? computeOtsuThreshold(lumArr)
+        : (parseInt(threshMode, 10) || 120);
+
+      // Find widest contiguous open-path run per row in the ROI
+      const minRun = Math.max(4, Math.floor(w * 0.06));
+      let weightedCenterSum = 0;
+      let totalRunWeight = 0;
+      let fullWidthRows = 0;
+      const bandSamples = [];
 
       for (let y = 0; y < roiH; y++) {
-        for (let x = 0; x < w; x++) {
-          const idx = (y * w + x) * 4;
-          const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-          if (polarity === "bright" && lum > thresh) {
-            const wt = lum - thresh;
-            weightedX += x * wt;
-            totalWeight += wt;
-          } else if (polarity === "dark" && lum < thresh) {
-            const wt = thresh - lum;
-            weightedX += x * wt;
-            totalWeight += wt;
+        let bestLen = 0;
+        let bestStart = 0;
+        let curStart = -1;
+
+        for (let x = 0; x <= w; x++) {
+          const isOpen = x < w && (
+            polarity === "bright"
+              ? lumArr[y * w + x] >= thresh
+              : lumArr[y * w + x] <= thresh
+          );
+          if (isOpen) {
+            if (curStart === -1) curStart = x;
+          } else if (curStart !== -1) {
+            const len = x - curStart;
+            if (len > bestLen) {
+              bestLen = len;
+              bestStart = curStart;
+            }
+            curStart = -1;
+          }
+        }
+
+        if (bestLen >= minRun) {
+          if (bestLen >= w * 0.9) fullWidthRows++;
+          const rowCenter = bestStart + bestLen / 2;
+          weightedCenterSum += rowCenter * bestLen;
+          totalRunWeight += bestLen;
+          if (y % 4 === 0) {
+            bandSamples.push({ y: roiY + y, x1: bestStart, x2: bestStart + bestLen });
           }
         }
       }
 
       let offset = 0;
-      if (totalWeight > 0) {
-        const cx = weightedX / totalWeight;
+      if (totalRunWeight > 0 && fullWidthRows < roiH * 0.85) {
+        const cx = weightedCenterSum / totalRunWeight;
         const norm = ((cx / w) - 0.5) * 200;
         offset = Math.max(-100, Math.min(100, Math.round(norm)));
       }
 
-      updateOffsetUI(offset, $("autoAlignChk").checked);
+      lastDetectedCorridor = { roiY, roiH, bandSamples };
+      updateOffsetUI(offset, $("autoAlignChk").checked, false);
     }
 
     function drawPhotoWithOverlay(img, offset) {
@@ -2273,29 +2344,44 @@
       canvas.style.display = "block";
       $("photoPlaceholder").style.display = "none";
 
+      // Show detected open-corridor band subtly
+      if (lastDetectedCorridor && lastDetectedCorridor.bandSamples.length > 0) {
+        ctx.fillStyle = "rgba(57, 197, 207, 0.22)";
+        for (const s of lastDetectedCorridor.bandSamples) {
+          ctx.fillRect(s.x1, s.y, s.x2 - s.x1, 3);
+        }
+      }
+
       const roiY = Math.floor(h * 0.45);
       const midX = w / 2;
       const targetX = midX + (offset / 100) * midX;
 
-      ctx.strokeStyle = "rgba(255,255,255,0.55)";
+      // Center reference line (offset = 0)
+      ctx.strokeStyle = "rgba(255,255,255,0.65)";
       ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.moveTo(midX, 0);
       ctx.lineTo(midX, h);
       ctx.stroke();
 
+      // Steering vector line in Sun Neon Yellow
       ctx.strokeStyle = "#ffe600";
       ctx.setLineDash([]);
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 3.5;
       ctx.beginPath();
       ctx.moveTo(midX, h);
       ctx.lineTo(targetX, roiY);
       ctx.stroke();
 
+      // Target crosshair dot
       ctx.fillStyle = "#ffe600";
       ctx.beginPath();
       ctx.arc(targetX, roiY, 7, 0, Math.PI * 2);
       ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "#1c190d";
+      ctx.stroke();
     }
 
     function loadAndAnalyzeImage(src, onErr) {
@@ -2343,15 +2429,36 @@
       }
     }
 
-    // Tap/Click directly on the photo to aim the rover center offset
-    $("photoCanvas").addEventListener("click", (e) => {
+    // Tap or drag directly on the photo to aim the rover center offset
+    (function setupPhotoAim() {
       const canvas = $("photoCanvas");
-      if (!canvas.width) return;
-      const rect = canvas.getBoundingClientRect();
-      const relX = (e.clientX - rect.left) / rect.width;
-      const offset = Math.max(-100, Math.min(100, Math.round((relX - 0.5) * 200)));
-      updateOffsetUI(offset, $("autoAlignChk").checked);
-    });
+      let aiming = false;
+
+      const aimAt = (clientX, sendNow) => {
+        if (!canvas.width) return;
+        const rect = canvas.getBoundingClientRect();
+        if (!rect.width) return;
+        const relX = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+        const offset = Math.max(-100, Math.min(100, Math.round((relX - 0.5) * 200)));
+        updateOffsetUI(offset, sendNow, true);
+      };
+
+      canvas.addEventListener("pointerdown", (e) => {
+        if (!canvas.width) return;
+        aiming = true;
+        canvas.setPointerCapture(e.pointerId);
+        aimAt(e.clientX, false);
+      });
+      canvas.addEventListener("pointermove", (e) => {
+        if (aiming) aimAt(e.clientX, false);
+      });
+      canvas.addEventListener("pointerup", (e) => {
+        if (!aiming) return;
+        aiming = false;
+        aimAt(e.clientX, $("autoAlignChk").checked);
+      });
+      canvas.addEventListener("pointercancel", () => { aiming = false; });
+    })();
 
     $("pathPolarity").addEventListener("change", () => {
       if (loadedImageEl) analyzeLoadedImage(loadedImageEl);
@@ -2363,27 +2470,27 @@
 
     document.querySelectorAll(".preset-offset").forEach((btn) => {
       btn.addEventListener("click", () => {
-        updateOffsetUI(parseInt(btn.dataset.val, 10), true);
+        updateOffsetUI(parseInt(btn.dataset.val, 10), true, true);
       });
     });
 
     $("btnOffsetMinus").addEventListener("click", () => {
       const cur = parseInt($("manualOffsetSlider").value, 10) || 0;
-      updateOffsetUI(cur - 5, true);
+      updateOffsetUI(cur - 5, true, true);
     });
 
     $("btnOffsetPlus").addEventListener("click", () => {
       const cur = parseInt($("manualOffsetSlider").value, 10) || 0;
-      updateOffsetUI(cur + 5, true);
+      updateOffsetUI(cur + 5, true, true);
     });
 
     $("manualOffsetSlider").addEventListener("input", (e) => {
-      updateOffsetUI(e.target.value, false);
+      updateOffsetUI(e.target.value, false, true);
     });
 
     $("manualOffsetSlider").addEventListener("change", (e) => {
       if ($("autoAlignChk").checked) {
-        updateOffsetUI(e.target.value, true);
+        updateOffsetUI(e.target.value, true, true);
       }
     });
 
