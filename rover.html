@@ -1291,9 +1291,9 @@
           <div class="manual-grid">
             <div class="dpad-wrap">
               <div class="dpad">
-                <div></div>
+                <button type="button" class="btn-amber manual-btn" data-cmd="manual:fl" disabled>↖ Curve L</button>
                 <button type="button" class="btn-neon manual-btn" data-cmd="manual:fwd" disabled>▲ Front</button>
-                <div></div>
+                <button type="button" class="btn-amber manual-btn" data-cmd="manual:fr" disabled>↗ Curve R</button>
 
                 <button type="button" class="btn-neon manual-btn" data-cmd="manual:left" disabled>◄ Left</button>
                 <button type="button" id="btnManualStop" class="btn-stop" disabled>■ Stop</button>
@@ -1303,8 +1303,18 @@
                 <button type="button" class="btn-neon manual-btn" data-cmd="manual:back" disabled>▼ Back</button>
                 <div></div>
               </div>
-              <div style="font-size:0.75rem;color:var(--muted);font-weight:600;">
-                Hold button (or Arrow keys) to move; releasing stops immediately.
+              <div style="width:100%;max-width:270px;display:flex;flex-direction:column;gap:8px;">
+                <div class="slider-row">
+                  <div style="display:flex;justify-content:space-between;">
+                    <span>Drive Speed</span>
+                    <span id="manualSpeedLbl" style="font-family:var(--mono);">185</span>
+                  </div>
+                  <input id="manualSpeedSlider" type="range" min="80" max="255" value="185" disabled />
+                </div>
+                <div class="semi-row">
+                  <button type="button" id="btnManualModeToggle" style="font-size:0.78rem;" disabled>Mode: Hold</button>
+                  <button type="button" class="semi-btn" data-cmd="compass:off" style="font-size:0.78rem;" disabled>Compass: Off</button>
+                </div>
               </div>
             </div>
 
@@ -1312,25 +1322,26 @@
               <div>
                 <div style="font-size:0.78rem;color:var(--muted);font-weight:700;text-transform:uppercase;margin-bottom:6px;">Probe Servo (SG90)</div>
                 <div class="semi-row">
-                  <button type="button" class="btn-amber semi-btn" data-cmd="servo:up" disabled>⬆ Servo Up (90°)</button>
-                  <button type="button" class="btn-amber semi-btn" data-cmd="servo:down" disabled>⬇ Servo Down (160°)</button>
+                  <button type="button" class="btn-amber semi-btn" data-cmd="servo:up" disabled>⬆ Servo Up (160°)</button>
+                  <button type="button" class="btn-amber semi-btn" data-cmd="servo:down" disabled>⬇ Servo Down (90°)</button>
                 </div>
-                <button type="button" class="btn-neon semi-btn" data-cmd="servo:flip" style="width:100%;margin-top:8px;" disabled>🔄 Flip Servo Side (160° ⟷ 20°)</button>
+                <button type="button" class="btn-neon semi-btn" data-cmd="servo:swap" style="width:100%;margin-top:8px;" disabled>🔄 Swap Up / Down</button>
                 <div class="slider-row" style="margin-top:8px;">
                   <div style="display:flex;justify-content:space-between;">
                     <span>Fine-Tune Down Angle</span>
-                    <span id="srvAngleLbl" style="font-family:var(--mono);">160°</span>
+                    <span id="srvAngleLbl" style="font-family:var(--mono);">90°</span>
                   </div>
-                  <input id="srvAngleSlider" type="range" min="0" max="180" value="160" disabled />
+                  <input id="srvAngleSlider" type="range" min="0" max="180" value="90" disabled />
                 </div>
               </div>
 
               <div>
-                <div style="font-size:0.78rem;color:var(--muted);font-weight:700;text-transform:uppercase;margin-bottom:6px;">Water Pump (L298N)</div>
+                <div style="font-size:0.78rem;color:var(--muted);font-weight:700;text-transform:uppercase;margin-bottom:6px;">Water Pump (L298N / Relay)</div>
                 <div class="semi-row">
-                  <button type="button" class="btn-start semi-btn" data-cmd="pump:on" disabled>💧 Pump ON</button>
+                  <button type="button" class="btn-start semi-btn" data-cmd="pump:on" disabled>💧 Pump ON (2.5s)</button>
                   <button type="button" class="btn-stop semi-btn" data-cmd="pump:off" disabled>🚫 Pump OFF</button>
                 </div>
+                <button type="button" class="semi-btn" data-cmd="pump:invert" style="width:100%;margin-top:8px;font-size:0.78rem;" disabled>⚡ Invert Relay Polarity</button>
               </div>
             </div>
           </div>
@@ -1663,6 +1674,8 @@
       cmdInput.disabled = !connected;
       $("btnManualStop").disabled = !connected;
       $("srvAngleSlider").disabled = !connected;
+      $("manualSpeedSlider").disabled = !connected;
+      $("btnManualModeToggle").disabled = !connected;
       document.querySelectorAll(".manual-btn, .semi-btn").forEach((b) => {
         b.disabled = !connected;
       });
@@ -3197,6 +3210,7 @@
     // ==========================================================
     let manualHoldTimer = null;
     let activeManualBtn = null;
+    let isLatchMode = false;
 
     function startManualHold(btn, cmd) {
       if (!isAnyConnected()) return;
@@ -3205,9 +3219,11 @@
       if (btn) btn.classList.add("holding");
       $("manualStatusPill").textContent = `Active: ${cmd}`;
       sendCommand(cmd);
-      manualHoldTimer = setInterval(() => {
-        if (isAnyConnected()) sendCommand(cmd);
-      }, 350);
+      if (!isLatchMode) {
+        manualHoldTimer = setInterval(() => {
+          if (isAnyConnected()) sendCommand(cmd);
+        }, 350);
+      }
     }
 
     function stopManualHold(sendStop = true) {
@@ -3229,17 +3245,36 @@
       const cmd = btn.dataset.cmd;
       btn.addEventListener("pointerdown", (e) => {
         e.preventDefault();
-        btn.setPointerCapture(e.pointerId);
-        startManualHold(btn, cmd);
+        if (isLatchMode) {
+          startManualHold(btn, cmd);
+        } else {
+          btn.setPointerCapture(e.pointerId);
+          startManualHold(btn, cmd);
+        }
       });
-      btn.addEventListener("pointerup", () => stopManualHold(true));
-      btn.addEventListener("pointercancel", () => stopManualHold(true));
+      btn.addEventListener("pointerup", () => { if (!isLatchMode) stopManualHold(true); });
+      btn.addEventListener("pointercancel", () => { if (!isLatchMode) stopManualHold(true); });
       btn.addEventListener("lostpointercapture", () => {
-        if (activeManualBtn === btn) stopManualHold(true);
+        if (!isLatchMode && activeManualBtn === btn) stopManualHold(true);
       });
     });
 
     $("btnManualStop").addEventListener("click", () => stopManualHold(true));
+
+    $("btnManualModeToggle").addEventListener("click", () => {
+      isLatchMode = !isLatchMode;
+      $("btnManualModeToggle").textContent = isLatchMode ? "Mode: Latch" : "Mode: Hold";
+      sendCommand(isLatchMode ? "manual:latch" : "manual:hold");
+    });
+
+    $("manualSpeedSlider").addEventListener("input", (e) => {
+      $("manualSpeedLbl").textContent = e.target.value;
+    });
+    $("manualSpeedSlider").addEventListener("change", (e) => {
+      const cmd = `speed:${e.target.value}`;
+      $("manualStatusPill").textContent = `Sent: ${cmd}`;
+      sendCommand(cmd);
+    });
 
     document.querySelectorAll(".semi-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -3400,14 +3435,24 @@
         updateStateBadge("STATE:MANUAL_LEFT");
       } else if (lower === "manual:right") {
         updateStateBadge("STATE:MANUAL_RIGHT");
+      } else if (lower === "manual:fl") {
+        updateStateBadge("STATE:MANUAL_CURVE_LEFT");
+      } else if (lower === "manual:fr") {
+        updateStateBadge("STATE:MANUAL_CURVE_RIGHT");
       } else if (lower === "manual:stop") {
         updateStateBadge("ROVER STOPPED");
+      } else if (lower === "manual:latch" || lower === "manual:hold") {
+        processIncomingLine(`MANUAL_MODE:${lower.substring(7).toUpperCase()}`);
+      } else if (lower.startsWith("speed:")) {
+        processIncomingLine(`SPEED_SET:${cmd.substring(6)}`);
       } else if (lower === "servo:up") {
         processIncomingLine("STATE:PROBE_UP");
       } else if (lower === "servo:down") {
         processIncomingLine("STATE:PROBE_DOWN");
-      } else if (lower === "servo:flip") {
-        processIncomingLine("SERVO_SIDE_FLIPPED");
+      } else if (lower === "servo:swap" || lower === "servo:flip") {
+        processIncomingLine("SERVO_SWAPPED");
+      } else if (lower === "pump:invert") {
+        processIncomingLine("PUMP_INVERTED");
       } else if (lower.startsWith("down:")) {
         processIncomingLine(`SERVO_DOWN_SET:${cmd.substring(5)}`);
       } else if (lower === "pump:on") {
