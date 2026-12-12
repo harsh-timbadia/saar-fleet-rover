@@ -1310,10 +1310,18 @@
 
             <div class="semi-auto-box">
               <div>
-                <div style="font-size:0.78rem;color:var(--muted);font-weight:700;text-transform:uppercase;margin-bottom:6px;">Probe Servo (MG995)</div>
+                <div style="font-size:0.78rem;color:var(--muted);font-weight:700;text-transform:uppercase;margin-bottom:6px;">Probe Servo (SG90)</div>
                 <div class="semi-row">
-                  <button type="button" class="btn-amber semi-btn" data-cmd="servo:up" disabled>⬆ Servo Up</button>
-                  <button type="button" class="btn-amber semi-btn" data-cmd="servo:down" disabled>⬇ Servo Down</button>
+                  <button type="button" class="btn-amber semi-btn" data-cmd="servo:up" disabled>⬆ Servo Up (90°)</button>
+                  <button type="button" class="btn-amber semi-btn" data-cmd="servo:down" disabled>⬇ Servo Down (160°)</button>
+                </div>
+                <button type="button" class="btn-neon semi-btn" data-cmd="servo:flip" style="width:100%;margin-top:8px;" disabled>🔄 Flip Servo Side (160° ⟷ 20°)</button>
+                <div class="slider-row" style="margin-top:8px;">
+                  <div style="display:flex;justify-content:space-between;">
+                    <span>Fine-Tune Down Angle</span>
+                    <span id="srvAngleLbl" style="font-family:var(--mono);">160°</span>
+                  </div>
+                  <input id="srvAngleSlider" type="range" min="0" max="180" value="160" disabled />
                 </div>
               </div>
 
@@ -1654,6 +1662,7 @@
       btnSendCmd.disabled = !connected;
       cmdInput.disabled = !connected;
       $("btnManualStop").disabled = !connected;
+      $("srvAngleSlider").disabled = !connected;
       document.querySelectorAll(".manual-btn, .semi-btn").forEach((b) => {
         b.disabled = !connected;
       });
@@ -3240,6 +3249,15 @@
       });
     });
 
+    $("srvAngleSlider").addEventListener("input", (e) => {
+      $("srvAngleLbl").textContent = `${e.target.value}°`;
+    });
+    $("srvAngleSlider").addEventListener("change", (e) => {
+      const cmd = `down:${e.target.value}`;
+      $("manualStatusPill").textContent = `Sent: ${cmd}`;
+      sendCommand(cmd);
+    });
+
     // Optional keyboard arrow keys for desktop manual driving
     const keyMap = { ArrowUp: "manual:fwd", ArrowDown: "manual:back", ArrowLeft: "manual:left", ArrowRight: "manual:right" };
     let activeKey = null;
@@ -3388,6 +3406,10 @@
         processIncomingLine("STATE:PROBE_UP");
       } else if (lower === "servo:down") {
         processIncomingLine("STATE:PROBE_DOWN");
+      } else if (lower === "servo:flip") {
+        processIncomingLine("SERVO_SIDE_FLIPPED");
+      } else if (lower.startsWith("down:")) {
+        processIncomingLine(`SERVO_DOWN_SET:${cmd.substring(5)}`);
       } else if (lower === "pump:on") {
         processIncomingLine("STATE:WATERING");
         processIncomingLine(`9,${simLat.toFixed(6)},${simLng.toFixed(6)},${simHdg},${simFront},${simLeft},${simRight},${simMoist},100,${simFert}`);
